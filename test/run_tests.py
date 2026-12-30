@@ -342,6 +342,30 @@ def test_passwords(far_dir, work):
         t = far.wait_for(lambda s: 'docs' in s or prompt(s), 5, 'shares')
         got = connections()
         check('a remembered password is used instead of asking', not prompt(far.screen()) and len(got) == 1, f'{t:.2f}s, {got}')
+
+        def title(text):
+            return lambda s: text in s.splitlines()[0]
+
+        def up(where, what):
+            far.press('home')
+            far.press('enter')
+            far.wait_for(title(where), 3, what)
+
+        # The remembered password has made it a favorite.
+        up('WORKGROUP', 'the network list')
+        check('".." from a favorite goes back to the list it was entered from', True)
+        up('Microsoft Windows Network', 'the network')
+        far.press('home')
+        far.press('enter')
+        far.wait_for(lambda s: 'Microsoft Windows Network' not in s.splitlines()[0] and 'Favorites' in s, 3, 'the root')
+        put_cursor_on(far, 'Favorites')
+        far.press('enter')
+        far.wait_for(title('Favorites'), 3, 'favorites')
+        put_cursor_on(far, 'FAKE001')
+        far.press('enter')
+        far.wait_for(lambda s: 'docs' in s, 5, 'shares')
+        up('Favorites', 'favorites again')
+        check('...and to Favorites if it was entered from there', True)
     finally:
         far.kill()
 

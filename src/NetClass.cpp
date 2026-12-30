@@ -1328,14 +1328,7 @@ bool NetBrowser::GetResourceParent(const NetResource& SrcRes, NetResource* DstNe
 {
 	SetLastError(0);
 
-	if (CheckFavoriteItem(&SrcRes) ||
-		Opt.FavoritesFlags & FAVORITES_UPBROWSE_TO_FAVORITES)
-	{
-		if (GetFavoritesParent(SrcRes, DstNetResource))
-			return true;
-	}
-
-	// We have probably just come from there.
+	// Back to where we came from, be it the network or Favorites.
 	bool IsRoot;
 	NetResource Parent;
 
@@ -1348,6 +1341,14 @@ bool NetBrowser::GetResourceParent(const NetResource& SrcRes, NetResource* DstNe
 			*DstNetResource = std::move(Parent);
 
 		return true;
+	}
+
+	// Opened directly, so there is nowhere to go back to.
+	if (CheckFavoriteItem(&SrcRes) ||
+		Opt.FavoritesFlags & FAVORITES_UPBROWSE_TO_FAVORITES)
+	{
+		if (GetFavoritesParent(SrcRes, DstNetResource))
+			return true;
 	}
 
 	// We can work these out by ourselves. Asking would mean waiting for the legacy browser,
@@ -2186,8 +2187,8 @@ bool NetBrowser::SetOpenFromCommandLine(wchar_t* cmd)
 			lstrcpy(PathCopy, Path);
 			ExpandEnvironmentStrings(PathCopy, Path, static_cast<DWORD>(std::size(Path)));
 		}
-		if (!GotoFavorite(Path))
-			GotoComputer(Path);
+		if (GotoFavorite(Path) || GotoComputer(Path))
+			Scanner::ForgetParent(CurResource);
 		return true;
 	}
 

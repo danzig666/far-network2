@@ -146,6 +146,7 @@ namespace Scanner
 
 	// Remembered parents, so that ".." doesn't have to ask the network.
 	void RememberParent(const NetResource& Child, const NetResource* Parent);
+	void ForgetParent(const NetResource& Child);
 	bool FindParent(const NetResource& Child, bool& IsRoot, NetResource& Parent);
 
 	// The domain of this computer, remembered across sessions.

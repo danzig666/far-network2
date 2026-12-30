@@ -833,6 +833,15 @@ namespace Scanner
 		return Identity;
 	}
 
+	// Favorites don't know the provider of a computer, but it's the same computer.
+	static string ParentKey(const NetResource& Child)
+	{
+		auto Res = Child;
+		if (Res.dwDisplayType == RESOURCEDISPLAYTYPE_SERVER)
+			Res.lpProvider.clear();
+		return ItemIdentity(Res);
+	}
+
 	class ScanJob
 	{
 	public:
@@ -1868,14 +1877,19 @@ namespace Scanner
 
 	void RememberParent(const NetResource& Child, const NetResource* Parent)
 	{
-		auto& Item = S->Parents[ItemKey(Child)];
+		auto& Item = S->Parents[ParentKey(Child)];
 		Item.IsRoot = !Parent;
 		Item.Parent = Parent? *Parent : NetResource{};
 	}
 
+	void ForgetParent(const NetResource& Child)
+	{
+		S->Parents.erase(ParentKey(Child));
+	}
+
 	bool FindParent(const NetResource& Child, bool& IsRoot, NetResource& Parent)
 	{
-		const auto Found = S->Parents.find(ItemKey(Child));
+		const auto Found = S->Parents.find(ParentKey(Child));
 
 		if (Found == S->Parents.end())
 			return false;

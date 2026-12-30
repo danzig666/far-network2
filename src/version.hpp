@@ -1,6 +1,6 @@
 ﻿#include <farversion.hpp>
 
-#define PLUGIN_BUILD 110
+#define PLUGIN_BUILD 111
 #define PLUGIN_DESC L"Network Plugin for Far Manager"
 #define PLUGIN_NAME L"Network"
 #define PLUGIN_FILENAME L"Network.dll"

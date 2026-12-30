@@ -5,6 +5,10 @@ A drop-in replacement for the `Network.dll` of Far Manager that doesn't freeze F
 - **Computers are found through WS-Discovery as well,** the protocol of Explorer's Network folder. The legacy browser the stock plugin relies on is gone from most networks.
 - **Lists are cached,** also across restarts, and refreshed in the background. Ctrl+R rescans.
 
+## New in 3.0.111
+
+- **`..` goes back to where you came from.** Leaving a computer that is in Favorites, which includes every one with a remembered password, always led to Favorites. Now it only does if you entered from there, or opened the computer directly (`net:name`) with "Browse up to favorites if possible" on.
+
 ## New in 3.0.110
 
 - **Much shorter waits when a computer wants a password.** A refused logon from Favorites or while mapping a drive made Windows try WebDAV next: up to 17 s measured, now 0.03 s. It could also hide the real error, so that you got a message instead of the password prompt.
