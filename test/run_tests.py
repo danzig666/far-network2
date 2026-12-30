@@ -3,12 +3,19 @@
 The test build (build.cmd test) replaces the network with a fake one whose every
 call takes FARNET_TEST_DELAY_MS, so the outcome doesn't depend on the LAN.
 
-Usage: run_tests.py <Far install dir> <work dir>
+Usage: run_tests.py <Far install dir> <work dir> [<group>...]
+
+The groups (scan, cache, first, auth, update) don't depend on each other. Give each its own work dir to run them at the same time.
 """
+import filecmp
+import hashlib
+import http.server
+import json
 import os
 import re
 import shutil
 import sys
+import threading
 import time
 from fardriver import Far
 
@@ -244,12 +251,229 @@ def test_slow_legacy_browser(far_dir, work):
         far.kill()
 
 
+def put_cursor_on(far, name):
+    far.press('home')
+    for _ in range(20):
+        if name in far.screen().splitlines()[-4]:
+            return
+        far.press('down')
+        time.sleep(0.05)
+    raise RuntimeError(f'could not put the cursor on {name}')
+
+
+def test_passwords(far_dir, work):
+    shutil.rmtree(os.path.join(work, 'Profile'), ignore_errors=True)
+    log = os.path.join(work, 'connections.log')
+    env = {'FARNET_TEST_SERVERS': '3', 'FARNET_TEST_DELAY_MS': '100', 'FARNET_TEST_AUTH': '1', 'FARNET_TEST_LOG': log}
+
+    def connections():
+        lines = open(log, encoding='utf-8-sig').read().split('\n') if os.path.exists(log) else []
+        if os.path.exists(log):
+            os.remove(log)
+        return [l for l in lines if l]
+
+    def prompt(s):
+        return 'User name' in s and 'password' in s.lower()
+
+    def log_on(far, password, remember=False):
+        far.type('joe')
+        far.press('esc') if 'joe' in ''.join(far.screen().split('joe')[2:]) else None  # history popup
+        far.press('tab')
+        far.type(password)
+        if remember:
+            far.press('tab')
+            far._key(0x20, ' ')
+        time.sleep(0.2)
+        far.press('enter')
+
+    far = Far(far_dir, env)
+    try:
+        open_network(far)
+        far.wait_for(lambda s: fakes(s) == 3 and 'Esc]' not in s, 10, 'domain listing')
+        put_cursor_on(far, 'FAKE001')
+        far.press('enter')
+        t = far.wait_for(prompt, 5, 'password prompt')
+        check('a server that wants a password asks for it', True, f'{t:.2f}s')
+        got = connections()
+        check('...without trying the default credentials again', not got, str(got))
+
+        far.press('esc')
+        far.wait_for(lambda s: not prompt(s), 3, 'prompt to close')
+        time.sleep(0.7)
+        check('Esc on the prompt is final', not prompt(far.screen()) and 'Error' not in far.screen() and fakes(far.screen()) == 3)
+
+        far.press('enter')
+        far.wait_for(prompt, 5, 'password prompt again')
+        log_on(far, 'wrong')
+        far.wait_for(lambda s: not prompt(s) and 'Error' in s, 5, 'error about the password')
+        got = connections()
+        check('a wrong password is reported, after both forms of the name', len(got) == 2, str(got))
+        far.press('esc')
+        far.wait_for(lambda s: 'Error' not in s, 3, 'error to close')
+        time.sleep(0.5)
+        check('...and nothing more happens after closing the error', not connections() and not prompt(far.screen()) and 'Error' not in far.screen())
+    finally:
+        far.kill()
+
+    far = Far(far_dir, env)
+    try:
+        open_network(far)
+        far.wait_for(lambda s: fakes(s) == 3 and 'Esc]' not in s, 10, 'domain listing')
+        put_cursor_on(far, 'FAKE001')
+        far.press('enter')
+        far.wait_for(prompt, 5, 'password prompt')
+        log_on(far, 'secret', remember=True)
+        t = far.wait_for(lambda s: 'docs' in s, 5, 'shares')
+        got = connections()
+        check('the right password gets in', True, f'{t:.2f}s')
+        check('...as a user of the server', got and got[-1].endswith('user=FAKE001\\joe'), str(got))
+        check('...asking the file server only', all('provider=-' not in l for l in got))
+        quit_far(far)
+        far.wait_exit(10)
+    finally:
+        far.kill()
+
+    far = Far(far_dir, env)
+    try:
+        open_network(far)
+        far.wait_for(lambda s: fakes(s) == 3 and 'Esc]' not in s, 10, 'domain listing')
+        put_cursor_on(far, 'FAKE001')
+        far.press('enter')
+        t = far.wait_for(lambda s: 'docs' in s or prompt(s), 5, 'shares')
+        got = connections()
+        check('a remembered password is used instead of asking', not prompt(far.screen()) and len(got) == 1, f'{t:.2f}s, {got}')
+    finally:
+        far.kill()
+
+
+def test_update(far_dir, work):
+    plugin = os.path.join(work, 'Plugins', 'Network', 'Network.dll')
+    original = os.path.join(ROOT, 'build', 'testdll', 'Network.dll')
+    released = os.path.join(ROOT, 'dist', 'x64', 'Network.dll')
+    dll = open(released, 'rb').read()
+    state = {'tag': 'v3.0.1', 'sha': hashlib.sha256(dll).hexdigest(), 'hang': False}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            base = f'http://127.0.0.1:{server.server_port}'
+            if self.path == '/latest':
+                assets = [{'name': n, 'size': 0, 'browser_download_url': f'{base}/{n}'} for n in ('Network.x64.dll', 'Network.x64.dll.sha256')]
+                body = json.dumps({'tag_name': state['tag'], 'html_url': base, 'body': 'Notes', 'assets': assets}).encode()
+            elif self.path.endswith('.sha256'):
+                body = (state['sha'] + '  Network.x64.dll\n').encode()
+            else:
+                if state['hang']:
+                    time.sleep(20)
+                body = dll
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {'FARNET_TEST_SERVERS': '1', 'FARNET_TEST_UPDATE_URL': f'http://127.0.0.1:{server.server_port}/latest'}
+
+    def leftovers():
+        return [n for n in os.listdir(os.path.dirname(plugin)) if n.endswith(('.old', '.new'))]
+
+    def ask(far):
+        far.press('f11')
+        far.wait_for(lambda s: 'check for updates' in s, 5, 'update menu item')
+        far.press('down')
+        far.press('enter')
+
+    def close(far, text):
+        far.press('enter')
+        far.wait_for(lambda s: text not in s, 3, 'message to close')
+
+    def quit_and_wait(far):
+        quit_far(far)
+        far.wait_exit(10)
+
+    far = Far(far_dir, env)
+    try:
+        ask(far)
+        far.wait_for(lambda s: 'is up to date' in s, 10, 'answer')
+        check('an older release is not offered', True)
+        close(far, 'is up to date')
+
+        state['tag'] = 'v3.0.999'
+        good = state['sha']
+        state['sha'] = '0' * 64
+        ask(far)
+        far.wait_for(lambda s: 'v3.0.999 is available' in s, 10, 'offer')
+        far.press('enter')
+        far.wait_for(lambda s: 'integrity check' in s, 10, 'refusal')
+        check('a download with the wrong checksum is refused', filecmp.cmp(plugin, original, shallow=False) and not leftovers())
+        close(far, 'integrity check')
+
+        state['sha'] = good
+        state['hang'] = True
+        ask(far)
+        far.wait_for(lambda s: 'is available' in s, 10, 'offer')
+        far.press('enter')
+        far.wait_for(lambda s: 'Downloading' in s and 'Esc: Cancel' in s, 10, 'wait box')
+        far.press('esc')
+        t = far.wait_for(lambda s: 'Downloading' not in s, 3, 'wait box to go')
+        check('Esc cancels a download', t < RESPONSIVE and filecmp.cmp(plugin, original, shallow=False), f'{t:.3f}s')
+
+        state['hang'] = False
+        ask(far)
+        far.wait_for(lambda s: 'is available' in s, 10, 'offer')
+        far.press('enter')
+        far.wait_for(lambda s: 'was updated to v3.0.999' in s, 10, 'success')
+        check('the running plugin is replaced', filecmp.cmp(plugin, released, shallow=False) and len(leftovers()) == 1, str(leftovers()))
+        close(far, 'was updated')
+        quit_and_wait(far)
+    finally:
+        far.kill()
+
+    far = Far(far_dir, env)
+    try:
+        far.press('f11')
+        far.wait_for(lambda s: 'check for updates' in s, 5, 'the new version in the menu')
+        check('the next start runs the new version and deletes the old file', not leftovers(), str(leftovers()))
+        far.press('esc')
+        time.sleep(0.3)
+        quit_and_wait(far)
+    finally:
+        far.kill()
+
+    # The way through an administrator process, without actually asking for the rights.
+    shutil.copy(original, plugin)
+    far = Far(far_dir, {**env, 'FARNET_TEST_ELEVATE': '1'})
+    try:
+        ask(far)
+        far.wait_for(lambda s: 'is available' in s, 10, 'offer')
+        far.press('enter')
+        far.wait_for(lambda s: 'was updated to v3.0.999' in s, 30, 'success')
+        check('the separate process replaces the plugin too', filecmp.cmp(plugin, released, shallow=False) and len(leftovers()) == 1, str(leftovers()))
+        close(far, 'was updated')
+        quit_and_wait(far)
+    finally:
+        far.kill()
+        server.shutdown()
+
+
 def main():
     src, work = sys.argv[1], sys.argv[2]
     make_far(src, work)
-    for test in (lambda: test_incremental_and_responsive(work), lambda: test_navigation_and_cache(work),
-                 lambda: test_hung_network(work), lambda: test_hung_first_open(work, work),
-                 lambda: test_slow_legacy_browser(work, work)):
+    groups = {
+        'scan': [lambda: test_incremental_and_responsive(work)],
+        'cache': [lambda: test_navigation_and_cache(work), lambda: test_hung_network(work)],
+        'first': [lambda: test_hung_first_open(work, work), lambda: test_slow_legacy_browser(work, work)],
+        'auth': [lambda: test_passwords(work, work)],
+        'update': [lambda: test_update(work, work)],
+    }
+    for test in [test for name in (sys.argv[3:] or groups) for test in groups[name]]:
         try:
             test()
         except Exception as e:

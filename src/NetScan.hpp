@@ -9,6 +9,7 @@
 // the user cancels, Far carries on at once, and the worker's late result is
 // dropped when the blocked call eventually returns.
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -32,7 +33,17 @@ namespace NetApi
 	bool IsReadable(const string& Remote);
 	bool IsResourceReadable(const NetResource& Res, bool ScanNetwork);
 	bool AddConnection(const NetResource& Res, bool Remember);
-	bool AddConnectionWithLogon(const NetResource& Res, string& Name, const string& Password, bool Remember, bool& CredentialConflict);
+	// Name comes back in the form that worked. Makes no further attempts once Cancelled is set.
+	bool AddConnectionWithLogon(const NetResource& Res, string& Name, const string& Password, bool Remember, bool& CredentialConflict, const std::atomic<bool>& Cancelled);
+
+	// Another user name or password might help.
+	bool IsLogonError(DWORD Error);
+	// Nobody there: connecting again would only take as long again.
+	bool IsUnreachableError(DWORD Error);
+
+	// The server under the name that gets there: its address if discovery has seen it answer
+	// from one, but its name leads nowhere (to an IPv6 address without file sharing, or nothing).
+	NetResource ReachableServer(const NetResource& Res);
 	bool CancelConnection(const string& LocalName, DWORD Flags, bool Force);
 }
 
@@ -41,13 +52,13 @@ bool StartWorker(std::function<void()> Fn);
 
 // Blocks until IsDone returns true or the user presses Esc (returns false).
 // A wait box with an Esc hint appears if this takes noticeably long.
-bool WaitCancellable(const std::function<bool()>& IsDone);
+bool WaitCancellable(const std::function<bool()>& IsDone, const wchar_t* What = nullptr);
 
 // Runs Fn on a worker and waits for it. Fn must own everything it uses: if the
 // user cancels, this returns Cancelled with ERROR_CANCELLED set while Fn keeps running.
 // Otherwise the last error set by Fn is preserved.
 template <typename Callable, typename Result>
-Result CallCancellable(Callable Fn, Result Cancelled)
+Result CallCancellable(Callable Fn, Result Cancelled, const wchar_t* What = nullptr)
 {
 	struct State
 	{
@@ -70,7 +81,7 @@ Result CallCancellable(Callable Fn, Result Cancelled)
 	if (!StartWorker(Body))
 		Body();
 
-	if (!WaitCancellable([&Shared]{ return InterlockedCompareExchange(&Shared->Done, 0, 0) != 0; }))
+	if (!WaitCancellable([&Shared]{ return InterlockedCompareExchange(&Shared->Done, 0, 0) != 0; }, What))
 	{
 		SetLastError(ERROR_CANCELLED);
 		return Cancelled;

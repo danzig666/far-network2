@@ -12,6 +12,8 @@ build.cmd test
 python test/run_tests.py "C:\Program Files\Far Manager" "%TEMP%\fartest"
 ```
 
+The groups `scan`, `cache`, `first`, `auth` and `update` can run at the same time: name one after a work dir of its own.
+
 `build.cmd test` builds `build\testdll\Network.dll` with `NETWORK_TEST_HOOKS`, which
 replaces the network with a fake one controlled by environment variables:
 
@@ -19,6 +21,10 @@ replaces the network with a fake one controlled by environment variables:
 |---|---|
 | `FARNET_TEST_SERVERS` | Number of fake servers. Setting it turns the fake on. |
 | `FARNET_TEST_DELAY_MS` | How long every "network call" takes. 600000 stands in for a hung provider. |
+| `FARNET_TEST_AUTH` | Set to 1 to have the servers want user `joe`, qualified with the server name, and password `secret`. |
+| `FARNET_TEST_UPDATE_URL` | Where to ask for the latest release instead of GitHub. |
+| `FARNET_TEST_ELEVATE` | Set to have an update go through the separate process that normally gets administrator rights, without asking for them. |
+| `FARNET_TEST_LOG` | File to log the connection attempts to. |
 | `FARNET_TEST_DISCOVERY` | Set to 1 to have discovery find `\\DISC000` at once and the fake servers come from the slow legacy browser. |
 
 Never install this DLL. The release builds don't contain the hooks.

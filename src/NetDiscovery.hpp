@@ -40,11 +40,24 @@ namespace Discovery
 	// Where a computer was last seen answering, so that reaching it doesn't depend on name resolution.
 	void RememberAddress(const std::wstring& Name, const std::wstring& Address);
 
+	enum class SmbState
+	{
+		Open,
+		Blocked,
+		Unknown, // the name doesn't resolve, or isn't a computer: it's up to Windows
+	};
+
 	// Whether the computer accepts connections on the SMB ports (445 or 139) within TimeoutMs.
 	// A firewall that drops them leaves Windows waiting for half a minute or more per attempt
-	// before it says ERROR_BAD_NETPATH. Returns true when it can't tell, such as when the name
-	// doesn't resolve: then it's up to Windows.
-	bool IsSmbReachable(const std::wstring& Server, unsigned TimeoutMs);
+	// before it says ERROR_BAD_NETPATH. A computer that answered is taken at its word for a while.
+	SmbState KnockSmb(const std::wstring& Server, unsigned TimeoutMs);
+
+	// The address a computer was last seen at, if that accepts SMB connections but none that its name
+	// resolves to does. Empty if the name is fine, or nothing better is known.
+	std::wstring AddressIfNameFails(const std::wstring& Server, unsigned TimeoutMs);
+
+	// The computer last seen at this address, empty if unknown.
+	std::wstring NameOf(const std::wstring& Address);
 }
 
 #endif // __NETDISCOVERY_HPP__

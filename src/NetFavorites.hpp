@@ -24,7 +24,8 @@ const wchar_t* FavoritesProvider();
 bool CheckFavoriteItem(const NetResource* pNR);
 bool InFavoriteExists(const wchar_t* lpRemoteName);
 void WriteFavoriteItem(const FAVORITEITEM* lpFavItem);
-bool ReadFavoriteItem(FAVORITEITEM* lpFavItem);
+// Credentials saved for the share, or else for its server. False if there are none.
+bool ReadFavoriteItem(const wchar_t* lpRemoteName, std::wstring& UserName, std::wstring& Password);
 bool GetFavoritesParent(const NetResource& SrcRes, NetResource* lpParent);
 bool GetFavoriteResource(const wchar_t* SrcName, NetResource* DstNetResource);
 bool RemoveFromFavorites(const wchar_t* SrcName);

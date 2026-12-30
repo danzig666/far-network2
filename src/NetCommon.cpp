@@ -30,7 +30,7 @@ const wchar_t* GetMsg(int MsgId)
 	return PsInfo.GetMsg(&MainGuid, MsgId);
 }
 
-TSaveScreen::TSaveScreen()
+TSaveScreen::TSaveScreen(const wchar_t* What)
 {
 	hScreen = PsInfo.SaveScreen(0, 0, -1, -1);
 	// No new messages, the language files stay the same: "Esc: Cancel" out of what's already there.
@@ -39,7 +39,7 @@ TSaveScreen::TSaveScreen()
 		if (*p != L'&')
 			CancelHint += *p;
 
-	const wchar_t* MsgItems[] = {GetMsg(MWaitForNetworkBrowse1), GetMsg(MWaitForNetworkBrowse2), CancelHint.c_str()};
+	const wchar_t* MsgItems[] = {GetMsg(MWaitForNetworkBrowse1), What? What : GetMsg(MWaitForNetworkBrowse2), CancelHint.c_str()};
 	PsInfo.Message(&MainGuid, nullptr, 0, {}, MsgItems,ARRAYSIZE(MsgItems), 0);
 }
 

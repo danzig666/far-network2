@@ -48,6 +48,14 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
 `Plugins\Network\Network.dll`. That DLL is all it takes. It needs no runtime
 installed, and the existing language files, help and settings keep working.
 
+## Updating
+
+F11 > **Network browser: check for updates** asks GitHub for the latest release. **Update
+now** downloads the DLL, checks its SHA-256 checksum and swaps it in while Far keeps
+running. If Far is in Program Files, Windows asks for administrator rights first. Restart
+Far to use the new version. Nothing is checked unless you ask for it. Versions before
+3.0.110 have to be updated by hand once.
+
 ## Using it
 
 - A panel title like `Net: WORKGROUP [Scanning the network... Esc]` means the scan

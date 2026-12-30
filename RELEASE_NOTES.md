@@ -5,6 +5,18 @@ A drop-in replacement for the `Network.dll` of Far Manager that doesn't freeze F
 - **Computers are found through WS-Discovery as well,** the protocol of Explorer's Network folder. The legacy browser the stock plugin relies on is gone from most networks.
 - **Lists are cached,** also across restarts, and refreshed in the background. Ctrl+R rescans.
 
+## New in 3.0.110
+
+- **Much shorter waits when a computer wants a password.** A refused logon from Favorites or while mapping a drive made Windows try WebDAV next: up to 17 s measured, now 0.03 s. It could also hide the real error, so that you got a message instead of the password prompt.
+- **Check for updates** in the plugins menu (F11): downloads the latest release, verifies its checksum and replaces the plugin while Far runs. Asks for administrator rights if Far is in Program Files.
+- **Computers whose name leads nowhere are reached by their address:** a name that resolves only to an IPv6 address without file sharing gave "The network path was not found" after 8 s. Now it opens, or asks for the password.
+- **Remembered passwords are used.** They were saved but never sent, and an empty logon was tried in their place.
+- **Fewer refused logons:** the default credentials aren't tried twice. Some servers delay the answer to every refused one.
+- **Esc is final:** cancelling a logon no longer brings up the password prompt, or keeps trying in the background.
+- **No password prompt for a computer that isn't there** when mapping a drive, and no endless retry with the same drive letter.
+- **Logging on to `\\NAS` as someone else no longer disconnects `\\NASWORK`** (any name that starts the same).
+- **A server that refused to list its shares isn't taken for an empty one.**
+
 ## New in 3.0.109
 
 - **Finds computers that have network discovery turned off** but share files: a NetBIOS query goes to every address of the local subnets (up to a /22) alongside WS-Discovery.
@@ -30,7 +42,7 @@ Run end to end on Far 3.0.6699 x64.
 **Not run yet:**
 - the x86 build (it compiles and its exports are correct)
 - mapping and disconnecting drives
-- typing into the password prompt (it does come up)
+- logging on to a real computer with a password (tested against simulated ones)
 - adding and removing favorites
 - a network with a working browse server
 

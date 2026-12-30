@@ -364,6 +364,9 @@ namespace
 
 	std::mutex AddressLock;
 	std::map<std::wstring, std::wstring> Addresses; // upper case name -> IPv4 address
+	std::map<std::wstring, ULONGLONG> OpenSince; // upper case name -> when it last accepted a connection
+	std::map<std::wstring, ULONGLONG> NameWorksSince; // the same, by one of the addresses its name resolves to
+	const ULONGLONG OpenTtlMs = 15 * 1000;
 
 	std::wstring UpperCase(std::wstring Text)
 	{
@@ -692,63 +695,41 @@ namespace Discovery
 
 	void RememberAddress(const std::wstring& Name, const std::wstring& Address)
 	{
+		in_addr Parsed;
+		if (InetPtonW(AF_INET, Address.c_str(), &Parsed) != 1)
+			return;
+
 		std::lock_guard<std::mutex> Lock(AddressLock);
 		Addresses[UpperCase(Name)] = Address;
 	}
 
-	bool IsSmbReachable(const std::wstring& Server, unsigned TimeoutMs)
+	static std::vector<sockaddr_storage> Resolve(const std::wstring& Host)
 	{
-		// Not a plain computer name: \\server@SSL\..., \\?\..., and the like are someone else's business.
-		if (Server.empty() || Server.find_first_of(L"@?") != std::wstring::npos)
-			return true;
+		std::vector<sockaddr_storage> Result;
+		addrinfoW Hints{};
+		Hints.ai_socktype = SOCK_STREAM;
+		Hints.ai_protocol = IPPROTO_TCP;
+		addrinfoW* Info = nullptr;
 
-		WSADATA Wsa;
-		if (WSAStartup(MAKEWORD(2, 2), &Wsa) != 0)
-			return true;
+		if (GetAddrInfoW(Host.c_str(), nullptr, &Hints, &Info) != 0)
+			return Result;
 
-		std::vector<sockaddr_storage> Targets;
-
-		const auto AddTargets = [&Targets](const wchar_t* Host)
+		for (auto* i = Info; i; i = i->ai_next)
 		{
-			addrinfoW Hints{};
-			Hints.ai_socktype = SOCK_STREAM;
-			Hints.ai_protocol = IPPROTO_TCP;
-			addrinfoW* Info = nullptr;
+			if ((i->ai_family != AF_INET && i->ai_family != AF_INET6) || i->ai_addrlen > sizeof(sockaddr_storage))
+				continue;
 
-			if (GetAddrInfoW(Host, nullptr, &Hints, &Info) != 0)
-				return;
-
-			for (auto* i = Info; i; i = i->ai_next)
-			{
-				if ((i->ai_family != AF_INET && i->ai_family != AF_INET6) || i->ai_addrlen > sizeof(sockaddr_storage))
-					continue;
-
-				sockaddr_storage Address{};
-				memcpy(&Address, i->ai_addr, i->ai_addrlen);
-				Targets.push_back(Address);
-			}
-
-			FreeAddrInfoW(Info);
-		};
-
-		std::wstring Known;
-		{
-			std::lock_guard<std::mutex> Lock(AddressLock);
-			const auto Found = Addresses.find(UpperCase(Server));
-			if (Found != Addresses.end())
-				Known = Found->second;
+			sockaddr_storage Address{};
+			memcpy(&Address, i->ai_addr, i->ai_addrlen);
+			Result.push_back(Address);
 		}
 
-		if (!Known.empty())
-			AddTargets(Known.c_str());
-		AddTargets(Server.c_str());
+		FreeAddrInfoW(Info);
+		return Result;
+	}
 
-		if (Targets.empty())
-		{
-			WSACleanup();
-			return true;
-		}
-
+	static bool AcceptsSmb(const std::vector<sockaddr_storage>& Targets, unsigned TimeoutMs)
+	{
 		std::vector<SOCKET> Pending;
 		bool Reachable = false;
 
@@ -756,6 +737,10 @@ namespace Discovery
 		{
 			for (const unsigned short Port: {445, 139})
 			{
+				// More than select can take
+				if (Reachable || Pending.size() == FD_SETSIZE)
+					break;
+
 				auto Address = Target;
 				int AddressSize;
 
@@ -781,17 +766,12 @@ namespace Discovery
 				{
 					Reachable = true;
 					closesocket(Socket);
-					break;
 				}
-
-				if (WSAGetLastError() == WSAEWOULDBLOCK)
+				else if (WSAGetLastError() == WSAEWOULDBLOCK)
 					Pending.push_back(Socket);
 				else
 					closesocket(Socket);
 			}
-
-			if (Reachable)
-				break;
 		}
 
 		const auto Start = GetTickCount64();
@@ -834,7 +814,101 @@ namespace Discovery
 		for (const auto Socket: Pending)
 			closesocket(Socket);
 
-		WSACleanup();
 		return Reachable;
+	}
+
+	SmbState KnockSmb(const std::wstring& Server, unsigned TimeoutMs)
+	{
+		// Not a plain computer name: \\server@SSL\..., \\?\..., and the like are someone else's business.
+		if (Server.empty() || Server.find_first_of(L"@?") != std::wstring::npos)
+			return SmbState::Unknown;
+
+		const auto Key = UpperCase(Server);
+		std::wstring Known;
+		{
+			std::lock_guard<std::mutex> Lock(AddressLock);
+
+			const auto Open = OpenSince.find(Key);
+			if (Open != OpenSince.end() && GetTickCount64() - Open->second < OpenTtlMs)
+				return SmbState::Open;
+
+			const auto Found = Addresses.find(Key);
+			if (Found != Addresses.end())
+				Known = Found->second;
+		}
+
+		WSADATA Wsa;
+		if (WSAStartup(MAKEWORD(2, 2), &Wsa) != 0)
+			return SmbState::Unknown;
+
+		// The address discovery has seen comes first: looking up a name that only NetBIOS knows takes seconds.
+		auto Result = !Known.empty() && AcceptsSmb(Resolve(Known), TimeoutMs / 2)? SmbState::Open : SmbState::Blocked;
+
+		if (Result != SmbState::Open)
+		{
+			const auto Targets = Resolve(Server);
+
+			if (Targets.empty())
+				Result = Known.empty()? SmbState::Unknown : SmbState::Blocked;
+			else if (AcceptsSmb(Targets, Known.empty()? TimeoutMs : TimeoutMs / 2))
+				Result = SmbState::Open;
+		}
+
+		WSACleanup();
+
+		std::lock_guard<std::mutex> Lock(AddressLock);
+		if (Result == SmbState::Open)
+			OpenSince[Key] = GetTickCount64();
+		else
+			OpenSince.erase(Key);
+
+		return Result;
+	}
+
+	std::wstring AddressIfNameFails(const std::wstring& Server, unsigned TimeoutMs)
+	{
+		const auto Key = UpperCase(Server);
+		std::wstring Known;
+		{
+			std::lock_guard<std::mutex> Lock(AddressLock);
+
+			const auto Checked = NameWorksSince.find(Key);
+			if (Checked != NameWorksSince.end() && GetTickCount64() - Checked->second < OpenTtlMs)
+				return {};
+
+			const auto Found = Addresses.find(Key);
+			if (Found != Addresses.end())
+				Known = Found->second;
+		}
+
+		if (Known.empty())
+			return {};
+
+		WSADATA Wsa;
+		if (WSAStartup(MAKEWORD(2, 2), &Wsa) != 0)
+			return {};
+
+		const auto NameWorks = AcceptsSmb(Resolve(Server), TimeoutMs / 2);
+		const auto AddressWorks = !NameWorks && AcceptsSmb(Resolve(Known), TimeoutMs / 2);
+		WSACleanup();
+
+		if (NameWorks)
+		{
+			std::lock_guard<std::mutex> Lock(AddressLock);
+			NameWorksSince[Key] = GetTickCount64();
+		}
+
+		return AddressWorks? Known : std::wstring{};
+	}
+
+	std::wstring NameOf(const std::wstring& Address)
+	{
+		std::lock_guard<std::mutex> Lock(AddressLock);
+
+		for (const auto& i: Addresses)
+			if (i.second == Address)
+				return i.first;
+
+		return {};
 	}
 }

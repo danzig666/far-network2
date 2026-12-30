@@ -35,7 +35,8 @@ private:
 	HANDLE hScreen;
 
 public:
-	TSaveScreen();
+	// What is going on: scanning the network unless told otherwise
+	explicit TSaveScreen(const wchar_t* What = nullptr);
 	~TSaveScreen();
 };
 

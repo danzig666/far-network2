@@ -5,6 +5,7 @@
 #include "NetLng.hpp"
 #include "NetCommon.hpp"
 #include "NetScan.hpp"
+#include "updater/Updater.hpp"
 
 #include "guid.hpp"
 #include <initguid.h>
@@ -34,6 +35,7 @@ void WINAPI SetStartupInfoW(const PluginStartupInfo* Info)
 	Opt.Read();
 	CommonRootResources = new NetResourceList{};
 	Scanner::Startup();
+	updater::CleanupOldFiles();
 }
 
 void WINAPI GetPluginInfoW(PluginInfo* Info)
@@ -55,9 +57,17 @@ void WINAPI GetPluginInfoW(PluginInfo* Info)
 
 	if (Opt.AddToPluginsMenu)
 	{
-		Info->PluginMenu.Guids = &MenuGuid;
-		Info->PluginMenu.Strings = PluginMenuStrings;
-		Info->PluginMenu.Count = std::size(PluginMenuStrings);
+		// Not in the language files: those of an installed Far stay as they are.
+		static const GUID Guids[] = {MenuGuid, UpdateMenuGuid};
+		static std::wstring UpdateString;
+		static const wchar_t* Strings[2];
+		UpdateString = std::wstring(PluginMenuStrings[0]) + L": check for updates";
+		Strings[0] = PluginMenuStrings[0];
+		Strings[1] = UpdateString.c_str();
+
+		Info->PluginMenu.Guids = Guids;
+		Info->PluginMenu.Strings = Strings;
+		Info->PluginMenu.Count = std::size(Strings);
 	}
 
 	Info->PluginConfig.Guids = &MenuGuid;
@@ -69,6 +79,19 @@ void WINAPI GetPluginInfoW(PluginInfo* Info)
 
 HANDLE WINAPI OpenW(const OpenInfo* Info)
 {
+	if (Info->OpenFrom == OPEN_PLUGINSMENU && Info->Guid && *Info->Guid == UpdateMenuGuid)
+	{
+		try
+		{
+			updater::CheckForUpdates();
+		}
+		catch (const std::exception&)
+		{
+		}
+
+		return nullptr;
+	}
+
 	auto hPlugin = std::make_unique<NetBrowser>();
 
 	if (Info->OpenFrom == OPEN_COMMANDLINE)

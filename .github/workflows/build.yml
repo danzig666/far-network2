@@ -44,6 +44,12 @@ jobs:
             Copy-Item dist/$arch/Network.pdb symbols/$name/$arch
           }
           New-Item -ItemType Directory -Force out | Out-Null
+          # The bare DLLs and their checksums are what "check for updates" downloads.
+          foreach ($arch in 'x64', 'x86') {
+            $dll = "Network.$arch.dll"
+            Copy-Item dist/$arch/Network.dll out/$dll
+            "$((Get-FileHash out/$dll -Algorithm SHA256).Hash.ToLower())  $dll" | Set-Content out/$dll.sha256 -Encoding ascii
+          }
           Compress-Archive -Path package/$name/* -DestinationPath out/$name.zip
           Compress-Archive -Path symbols/$name/* -DestinationPath out/$name-symbols.zip
           Get-ChildItem out -Filter *.zip | ForEach-Object {

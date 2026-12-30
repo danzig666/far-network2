@@ -174,6 +174,8 @@ public:
 	static bool AddConnectionExplicit(const NetResource* connectnr, bool Remember = true);
 	static bool AddConnectionWithLogon(const NetResource* nr, wchar_t* Name, const wchar_t* Password, bool Remember = true);
 	static bool AddConnectionFromFavorites(const NetResource* nr, bool Remember = true);
+	// Saved credentials first, then ask. The user having had enough is final.
+	static bool Logon(const NetResource* nr, bool Remember = true);
 
 	static bool GetResourceInfo(wchar_t* SrcName, NetResource& DstNetResource);
 	static bool GetResourceParent(const NetResource& SrcRes, NetResource* DstNetResource);

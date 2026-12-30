@@ -8,6 +8,7 @@
 #include "NetClass.hpp"
 #include "NetLng.hpp"
 #include "NetScan.hpp"
+#include "NetDiscovery.hpp"
 #include "guid.hpp"
 #include <PluginSettings.hpp>
 #include <DlgBuilder.hpp>
@@ -917,6 +918,14 @@ int NetBrowser::SetDirectory(const wchar_t* Dir, OPERATION_MODES OpMode)
 		// Far looks for the folder we came from, but that may not be listed yet.
 		PendingCursor = PCurResource->lpRemoteName.empty()? PCurResource->lpProvider : PCurResource->lpRemoteName;
 
+		// Entered by its address, but listed by its name
+		if (PCurResource->dwDisplayType == RESOURCEDISPLAYTYPE_SERVER && PendingCursor.size() > 2)
+		{
+			const auto Name = Discovery::NameOf(PendingCursor.substr(2));
+			if (!Name.empty())
+				PendingCursor = L"\\\\" + Name;
+		}
+
 		if (IsMSNetResource(*PCurResource))
 		{
 			NetResource nrParent;
@@ -1012,6 +1021,9 @@ int NetBrowser::SetDirectory(const wchar_t* Dir, OPERATION_MODES OpMode)
 
 bool NetBrowser::ChangeToDirectory(const wchar_t* Dir, OPERATION_MODES opmodes, bool IsExplicit)
 {
+	// The caller tells "not found" from "cancelled" by this, don't let an old one through.
+	SetLastError(0);
+
 	bool IsFind = (opmodes & OPM_FIND) != 0;
 	bool IsPgDn = (opmodes & OPM_PGDN) != 0;
 
@@ -1096,8 +1108,12 @@ bool NetBrowser::ChangeToDirectory(const wchar_t* Dir, OPERATION_MODES opmodes, 
 			else
 			{
 				if (!IsReadable(NewDir))
-					if (IsCancelled() || !AddConnection(Item) || !IsReadable(NewDir))
+				{
+					const auto Error = GetLastError();
+					// The default credentials have just been turned down, or there's nobody to give them to.
+					if (IsCancelled() || NetApi::IsLogonError(Error) || NetApi::IsUnreachableError(Error) || !AddConnection(Item) || !IsReadable(NewDir))
 						ConnectError = true;
+				}
 			}
 
 			if (ConnectError)
@@ -1105,10 +1121,8 @@ bool NetBrowser::ChangeToDirectory(const wchar_t* Dir, OPERATION_MODES opmodes, 
 				DWORD res = GetLastError();
 
 				if (!IsExplicit)
-					if (res == ERROR_INVALID_PASSWORD || res == ERROR_LOGON_FAILURE || res ==
-						ERROR_ACCESS_DENIED || res == ERROR_INVALID_HANDLE)
-						ConnectError = !((AddConnectionFromFavorites(&Item) ||
-							AddConnectionExplicit(&Item)) && IsReadable(NewDir));
+					if (NetApi::IsLogonError(res))
+						ConnectError = !(Logon(&Item) && IsReadable(NewDir));
 
 				if (ConnectError)
 				{
@@ -1133,6 +1147,11 @@ bool NetBrowser::ChangeToDirectory(const wchar_t* Dir, OPERATION_MODES opmodes, 
 		return true;
 	}
 
+	Item = CallCancellable([Item]{ return NetApi::ReachableServer(Item); }, Item);
+
+	if (IsCancelled())
+		return false;
+
 	// We've seen what's in there a moment ago, no need to ask if we can look.
 	if (IsExplicit || !Scanner::IsFresh(Scanner::MakeKey(&Item)))
 	{
@@ -1140,14 +1159,7 @@ bool NetBrowser::ChangeToDirectory(const wchar_t* Dir, OPERATION_MODES opmodes, 
 		{
 			auto res = GetLastError();
 
-			if (res == ERROR_INVALID_PASSWORD || res == ERROR_LOGON_FAILURE || res == ERROR_ACCESS_DENIED || res ==
-				ERROR_LOGON_TYPE_NOT_GRANTED)
-				ChangeDirSuccess = IsExplicit?
-					                   false :
-					                   (AddConnectionFromFavorites(&Item) || AddConnectionExplicit(
-						                   &Item));
-			else
-				ChangeDirSuccess = false;
+			ChangeDirSuccess = !IsExplicit && NetApi::IsLogonError(res) && Logon(&Item);
 
 			if (!ChangeDirSuccess)
 			{
@@ -1643,16 +1655,12 @@ bool NetBrowser::MapNetworkDrive(const wchar_t* RemoteName, bool AskDrive, bool 
 				if (AddConnection(newnr, Permanent))
 					break;
 			}
-			else if (ERROR_CANCELLED == GetLastError())
-				break;
-			else if ((AddConnectionFromFavorites(&newnr, Permanent) || AddConnectionExplicit(&newnr, Permanent)) &&
-				IsReadable(newnr.lpLocalName))
-				break;
-			else if (ERROR_CANCELLED == GetLastError())
+			// A password doesn't help if there's nobody there
+			else if (NetApi::IsLogonError(GetLastError()) && Logon(&newnr, Permanent) && IsReadable(newnr.lpLocalName))
 				break;
 
 			if (ERROR_CANCELLED == GetLastError())
-				break;
+				return false;
 
 			if (GetLastError() == ERROR_DEVICE_ALREADY_REMEMBERED)
 			{
@@ -1673,6 +1681,8 @@ bool NetBrowser::MapNetworkDrive(const wchar_t* RemoteName, bool AskDrive, bool 
 							1);
 						return false;
 					}
+
+					newnr.lpLocalName = NewLocalName;
 				}
 				else
 				{
@@ -1845,16 +1855,20 @@ bool NetBrowser::AddConnectionWithLogon(const NetResource* nr, wchar_t* Name, co
 	const NetResource Res = *nr;
 	const string UserName = Name;
 	const string UserPassword = Password;
+	const auto Cancelled = std::make_shared<std::atomic<bool>>(false);
 
-	const auto Logon = CallCancellable([Res, UserName, UserPassword, Remember]
+	const auto Logon = CallCancellable([Res, UserName, UserPassword, Remember, Cancelled]
 	{
 		Result Value{};
 		Value.Name = UserName;
-		Value.Succeeded = NetApi::AddConnectionWithLogon(Res, Value.Name, UserPassword, Remember, Value.CredentialConflict);
+		Value.Succeeded = NetApi::AddConnectionWithLogon(Res, Value.Name, UserPassword, Remember, Value.CredentialConflict, *Cancelled);
 		return Value;
 	}, Result{});
 
 	const auto Error = GetLastError();
+
+	if (Error == ERROR_CANCELLED)
+		*Cancelled = true;
 
 	if (Logon.CredentialConflict)
 	{
@@ -1878,26 +1892,25 @@ bool NetBrowser::AddConnectionWithLogon(const NetResource* nr, wchar_t* Name, co
 
 bool NetBrowser::AddConnectionFromFavorites(const NetResource* nr, bool Remember)
 {
-	//Try to search login info in registry
-	if (nr)
-	{
-		wchar_t Name[MAX_PATH];
-		wchar_t Pass[MAX_PATH];
-		Name[0] = Pass[0] = 0;
-		FAVORITEITEM Item =
-		{
-			nr->lpRemoteName.c_str(),
-			Name,
-			Pass
-		};
+	string Name, Password;
 
-		if (ReadFavoriteItem(&Item))
-		{
-			return AddConnectionWithLogon(nr, Name, Pass, Remember);
-		}
+	if (!nr || !ReadFavoriteItem(nr->lpRemoteName.c_str(), Name, Password))
+	{
+		SetLastError(ERROR_LOGON_FAILURE);
+		return false;
 	}
 
-	return false;
+	wchar_t NameBuffer[256];
+	lstrcpyn(NameBuffer, Name.c_str(), ARRAYSIZE(NameBuffer));
+	return AddConnectionWithLogon(nr, NameBuffer, Password.c_str(), Remember);
+}
+
+bool NetBrowser::Logon(const NetResource* nr, bool Remember)
+{
+	if (AddConnectionFromFavorites(nr, Remember))
+		return true;
+
+	return NetApi::IsLogonError(GetLastError()) && AddConnectionExplicit(nr, Remember);
 }
 
 string NetBrowser::GetLocalName(const string* RemoteName)
@@ -2225,6 +2238,11 @@ bool NetBrowser::GotoComputer(const wchar_t* Dir)
 	if (!GetResourceInfo(ComputerName, res))
 		return false;
 
+	res = CallCancellable([res]{ return NetApi::ReachableServer(res); }, res);
+
+	if (GetLastError() == ERROR_CANCELLED)
+		return false;
+
 	/*
 	if (!IsMSNetResource (res))
 	  return FALSE;
@@ -2236,9 +2254,8 @@ bool NetBrowser::GotoComputer(const wchar_t* Dir)
 		if (err == ERROR_CANCELLED)
 			return false;
 
-		if (err == ERROR_INVALID_PASSWORD || err == ERROR_LOGON_FAILURE || err == ERROR_ACCESS_DENIED || err ==
-			ERROR_INVALID_HANDLE || err == ERROR_LOGON_TYPE_NOT_GRANTED)
-			if (!((AddConnectionFromFavorites(&res) || AddConnectionExplicit(&res)) && IsResourceReadable(res)))
+		if (NetApi::IsLogonError(err))
+			if (!(Logon(&res) && IsResourceReadable(res)))
 			{
 				if (GetLastError() != ERROR_CANCELLED)
 					PsInfo.Message(

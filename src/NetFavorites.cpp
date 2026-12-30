@@ -139,25 +139,32 @@ void WriteFavoriteItem(const FAVORITEITEM* lpFavItem)
 	settings.Set(level_root, SZ_USERPASS, lpFavItem->lpPassword);
 }
 
-bool ReadFavoriteItem(FAVORITEITEM* lpFavItem)
+bool ReadFavoriteItem(const wchar_t* lpRemoteName, std::wstring& UserName, std::wstring& Password)
 {
-	if (lpFavItem)
-	{
-		auto split_path = SplitPath(lpFavItem->lpRemoteName);
-		PluginSettings settings(MainGuid, PsInfo.SettingsControl);
-		size_t level_root = 0;
-		for (const auto& piece: split_path)
-		{
-			level_root = settings.OpenSubKey(level_root, piece.c_str());
-			if (level_root == 0)
-				return false;
-		}
+	auto split_path = SplitPath(lpRemoteName);
+	PluginSettings settings(MainGuid, PsInfo.SettingsControl);
+	size_t level_root = 0;
+	bool found = false;
 
-		lpFavItem->lpUserName = _wcsdup(settings.Get(level_root, SZ_USERNAME, L""));
-		lpFavItem->lpPassword = _wcsdup(settings.Get(level_root, SZ_USERPASS, L""));
-		return true;
+	// Favorites, machine, share: the most specific one wins
+	for (const auto& piece: split_path)
+	{
+		level_root = settings.OpenSubKey(level_root, piece.c_str());
+		if (level_root == 0)
+			break;
+
+		const std::wstring name = settings.Get(level_root, SZ_USERNAME, L"");
+		const std::wstring password = settings.Get(level_root, SZ_USERPASS, L"");
+
+		if (!name.empty() || !password.empty())
+		{
+			UserName = name;
+			Password = password;
+			found = true;
+		}
 	}
-	return false;
+
+	return found;
 }
 
 bool GetFavoritesParent(const NetResource& SrcRes, NetResource* lpParent)

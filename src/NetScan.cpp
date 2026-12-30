@@ -48,6 +48,42 @@ namespace TestHooks
 
 	static void Delay() { if (const auto Ms = Env(L"FARNET_TEST_DELAY_MS")) Sleep(Ms); }
 
+	static void Log(const string& Text)
+	{
+		wchar_t Path[MAX_PATH];
+		if (!GetEnvironmentVariableW(L"FARNET_TEST_LOG", Path, ARRAYSIZE(Path)))
+			return;
+
+		static std::mutex Lock;
+		std::lock_guard<std::mutex> Guard(Lock);
+		if (const auto File = _wfopen(Path, L"a, ccs=UTF-8"))
+		{
+			fwprintf(File, L"%s\n", Text.c_str());
+			fclose(File);
+		}
+	}
+
+	// The fake servers want FAKEnnn\joe with the password "secret"
+	static std::atomic<bool> LoggedOn{false};
+
+	static bool NeedLogon() { return Env(L"FARNET_TEST_AUTH") && !LoggedOn; }
+
+	static DWORD Connect(const NETRESOURCE& Res, const wchar_t* Password, const wchar_t* Name)
+	{
+		Log(string(L"connect ") + Res.lpRemoteName + L" provider=" + (Res.lpProvider? Res.lpProvider : L"-") + L" user=" + (Name? Name : L"-"));
+		Delay();
+
+		if (!Env(L"FARNET_TEST_AUTH"))
+			return NO_ERROR;
+
+		const string User = Name? Name : L"";
+		if (User.size() < 4 || User.compare(User.size() - 4, 4, L"\\joe") != 0 || !Password || wcscmp(Password, L"secret") != 0)
+			return ERROR_LOGON_FAILURE;
+
+		LoggedOn = true;
+		return NO_ERROR;
+	}
+
 	static NetResource Make(DWORD DisplayType, DWORD Usage, const wchar_t* Remote)
 	{
 		NetResource Res;
@@ -87,6 +123,9 @@ namespace TestHooks
 			return NO_ERROR;
 		}
 
+		if (NeedLogon())
+			return ERROR_LOGON_FAILURE;
+
 		std::vector<NetResource> Shares;
 		for (const auto* Share: {L"\\docs", L"\\media"})
 			Shares.push_back(Make(RESOURCEDISPLAYTYPE_SHARE, RESOURCEUSAGE_CONNECTABLE, (Parent->lpRemoteName + Share).c_str()));
@@ -118,17 +157,116 @@ namespace NetApi
 	{
 		const auto Server = ServerOf(Remote);
 
-		if (Server.empty() || Discovery::IsSmbReachable(Server, SmbKnockMs))
+		if (Server.empty() || Discovery::KnockSmb(Server, SmbKnockMs) != Discovery::SmbState::Blocked)
 			return true;
 
 		SetLastError(ERROR_BAD_NETPATH);
 		return false;
 	}
 
+	bool IsLogonError(DWORD Error)
+	{
+		switch (Error)
+		{
+		case ERROR_ACCESS_DENIED:
+		case ERROR_INVALID_HANDLE:
+		case ERROR_INVALID_PASSWORD:
+		case ERROR_BAD_USERNAME:
+		case ERROR_SESSION_CREDENTIAL_CONFLICT:
+		case 1272: // ERROR_SMB_GUEST_LOGON_BLOCKED, not in every SDK
+		case ERROR_NO_LOGON_SERVERS:
+		case ERROR_LOGON_FAILURE:
+		case ERROR_ACCOUNT_RESTRICTION:
+		case ERROR_INVALID_LOGON_HOURS:
+		case ERROR_INVALID_WORKSTATION:
+		case ERROR_PASSWORD_EXPIRED:
+		case ERROR_ACCOUNT_DISABLED:
+		case ERROR_LOGON_TYPE_NOT_GRANTED:
+		case ERROR_PASSWORD_MUST_CHANGE:
+		case ERROR_ACCOUNT_LOCKED_OUT:
+			return true;
+
+		default:
+			return false;
+		}
+	}
+
+	bool IsUnreachableError(DWORD Error)
+	{
+		switch (Error)
+		{
+		case ERROR_REM_NOT_LIST:
+		case ERROR_BAD_NETPATH:
+		case ERROR_BAD_NET_NAME:
+		case ERROR_SEM_TIMEOUT:
+		case ERROR_NETWORK_UNREACHABLE:
+		case ERROR_HOST_UNREACHABLE:
+			return true;
+
+		default:
+			return false;
+		}
+	}
+
+	// Without a provider Windows asks them all in turn. When the file server says no, WebDAV
+	// is next, and it can take 20 seconds to find no web server there. On top of that its error
+	// hides the one that matters, so we wouldn't even know that a password is needed.
+	static NetResource WithProvider(const NetResource& Res)
+	{
+		const auto Server = ServerOf(Res.lpRemoteName);
+
+		// Not file servers, though they look like it
+		if (!Res.lpProvider.empty() || Server.empty() || Server.find(L'$') != string::npos ||
+			lstrcmpi(Server.c_str(), L"wsl.localhost") == 0 || lstrcmpi(Server.c_str(), L"tsclient") == 0 ||
+			lstrcmpi(Res.lpRemoteName.substr(2 + Server.size(), 12).c_str(), L"\\DavWWWRoot") == 0)
+			return Res;
+
+#ifdef NETWORK_TEST_HOOKS
+		if (!TestHooks::Fake())
+#endif
+		if (Discovery::KnockSmb(Server, SmbKnockMs) != Discovery::SmbState::Open)
+			return Res;
+
+		wchar_t Name[256];
+		DWORD Size = ARRAYSIZE(Name);
+
+		auto Result = Res;
+		if (WNetGetProviderName(WNNC_NET_LANMAN, Name, &Size) == NO_ERROR)
+			Result.lpProvider = Name;
+		return Result;
+	}
+
+	static DWORD Connect(NETRESOURCE& Res, const wchar_t* Password, const wchar_t* Name, DWORD Flags)
+	{
+#ifdef NETWORK_TEST_HOOKS
+		if (TestHooks::Fake())
+			return TestHooks::Connect(Res, Password, Name);
+#endif
+		return WNetAddConnection2(&Res, Password, Name, Flags);
+	}
+
 	static bool IsSmbResource(const NetResource& Res)
 	{
 		return (Res.dwDisplayType == RESOURCEDISPLAYTYPE_SERVER || Res.dwDisplayType == RESOURCEDISPLAYTYPE_SHARE) &&
 			(Res.lpProvider.empty() || Res.lpProvider.find(L"Microsoft Windows") != string::npos);
+	}
+
+	NetResource ReachableServer(const NetResource& Res)
+	{
+#ifdef NETWORK_TEST_HOOKS
+		if (TestHooks::Fake())
+			return Res;
+#endif
+		if (Res.dwDisplayType != RESOURCEDISPLAYTYPE_SERVER || !IsSmbResource(Res))
+			return Res;
+
+		const auto Address = Discovery::AddressIfNameFails(ServerOf(Res.lpRemoteName), SmbKnockMs);
+		if (Address.empty())
+			return Res;
+
+		auto Result = Res;
+		Result.lpRemoteName = L"\\\\" + Address;
+		return Result;
 	}
 
 	DWORD EnumResources(DWORD Scope, DWORD Type, DWORD Usage, const NetResource* Parent, const ResourceSink& Sink)
@@ -139,9 +277,13 @@ namespace NetApi
 		TestHooks::Delay();
 #endif
 
+		NetResource Qualified;
 		NETRESOURCE ParentRes;
 		if (Parent)
-			ParentRes = Parent->getNETRESOURCE();
+		{
+			Qualified = WithProvider(*Parent);
+			ParentRes = Qualified.getNETRESOURCE();
+		}
 
 		HANDLE Enum;
 		const auto OpenResult = WNetOpenEnum(Scope, Type, Usage, Parent? &ParentRes : nullptr, &Enum);
@@ -408,7 +550,10 @@ namespace NetApi
 		if (TestHooks::Fake())
 		{
 			TestHooks::Delay();
-			return true;
+			if (!TestHooks::NeedLogon())
+				return true;
+			SetLastError(ERROR_LOGON_FAILURE);
+			return false;
 		}
 		TestHooks::Delay();
 #endif
@@ -416,12 +561,21 @@ namespace NetApi
 		if (IsSmbResource(Res) && !KnockSmb(Res.lpRemoteName))
 			return false;
 
-		auto NetRes = Res.getNETRESOURCE();
+		const auto Qualified = WithProvider(Res);
+		auto NetRes = Qualified.getNETRESOURCE();
 		HANDLE Enum = INVALID_HANDLE_VALUE;
 		auto Error = WNetOpenEnum(RESOURCE_GLOBALNET, RESOURCETYPE_ANY, 0, &NetRes, &Enum);
 
 		if (Error != NO_ERROR)
 		{
+			// That was with the default credentials already. Trying them once more can't help, but servers
+			// that slow down password guessing make every failure cost seconds.
+			if (IsLogonError(Error) || IsUnreachableError(Error))
+			{
+				SetLastError(Error);
+				return false;
+			}
+
 			if (!AddConnection(Res, true))
 				return false;
 
@@ -440,23 +594,22 @@ namespace NetApi
 
 	bool AddConnection(const NetResource& Res, bool Remember)
 	{
-		auto NetRes = Res.getNETRESOURCE();
-		const auto Error = WNetAddConnection2(&NetRes, nullptr, nullptr, Remember? CONNECT_UPDATE_PROFILE : 0);
+#ifdef NETWORK_TEST_HOOKS
+		if (!TestHooks::Fake())
+#endif
+		if (!KnockSmb(Res.lpRemoteName))
+			return false;
+
+		const auto Qualified = WithProvider(Res);
+		auto NetRes = Qualified.getNETRESOURCE();
+		const auto Error = Connect(NetRes, nullptr, nullptr, Remember? CONNECT_UPDATE_PROFILE : 0);
 		SetLastError(Error);
 		return Error == NO_ERROR;
 	}
 
-	static size_t LeafOffset(const string& Path)
-	{
-		const auto Pos = Path.find_last_of(L"\\/");
-		return Pos == string::npos? 0 : Pos + 1;
-	}
-
 	static void DisconnectFromServer(const NetResource& Res)
 	{
-		// The server part of \\server or \\server\share
-		const auto Leaf = LeafOffset(Res.lpRemoteName);
-		const auto Server = Leaf <= 2? Res.lpRemoteName : Res.lpRemoteName.substr(0, Leaf - 1);
+		const auto Server = L"\\\\" + ServerOf(Res.lpRemoteName);
 
 		std::vector<string> Connections;
 		EnumResources(RESOURCE_CONNECTED, RESOURCETYPE_ANY, 0, nullptr, [&](std::vector<NetResource>&& Batch)
@@ -468,7 +621,8 @@ namespace NetApi
 
 		for (const auto& i: Connections)
 		{
-			if (lstrcmpi(i.substr(0, Server.size()).c_str(), Server.c_str()) == 0)
+			// \\NAS mustn't take \\NASWORK with it
+			if (lstrcmpi((L"\\\\" + ServerOf(i)).c_str(), Server.c_str()) == 0)
 				WNetCancelConnection2(i.c_str(), 0, TRUE);
 		}
 
@@ -476,39 +630,44 @@ namespace NetApi
 		WNetCancelConnection2(Server.c_str(), 0, TRUE);
 	}
 
-	bool AddConnectionWithLogon(const NetResource& Res, string& Name, const string& Password, bool Remember, bool& CredentialConflict)
+	bool AddConnectionWithLogon(const NetResource& Res, string& Name, const string& Password, bool Remember, bool& CredentialConflict, const std::atomic<bool>& Cancelled)
 	{
-		auto NetRes = Res.getNETRESOURCE();
+#ifdef NETWORK_TEST_HOOKS
+		if (!TestHooks::Fake())
+#endif
+		if (!KnockSmb(Res.lpRemoteName))
+			return false;
+
+		const auto Qualified = WithProvider(Res);
+		auto NetRes = Qualified.getNETRESOURCE();
 		const DWORD Flags = Remember? CONNECT_UPDATE_PROFILE : 0;
 
 		for (;;)
 		{
-			auto Error = WNetAddConnection2(&NetRes, Password.c_str(), Name.empty()? nullptr : Name.c_str(), Flags);
+			auto Error = Connect(NetRes, Password.c_str(), Name.empty()? nullptr : Name.c_str(), Flags);
 
-			if (Error == NO_ERROR)
-				return true;
-
-			if (Error == ERROR_SESSION_CREDENTIAL_CONFLICT)
+			if (Error == ERROR_SESSION_CREDENTIAL_CONFLICT && !Cancelled)
 			{
 				CredentialConflict = true;
 				// Trying to cancel existing connections
 				DisconnectFromServer(Res);
-				Error = WNetAddConnection2(&NetRes, Password.c_str(), Name.empty()? nullptr : Name.c_str(), Flags);
-
-				if (Error == NO_ERROR)
-					return true;
+				Error = Connect(NetRes, Password.c_str(), Name.empty()? nullptr : Name.c_str(), Flags);
 			}
 
-			if (!Name.empty() && Name.find_first_of(L"\\@") == string::npos)
+			if (Error == NO_ERROR)
+				return true;
+
+			const auto NameMightBeLocal =
+				Error == ERROR_LOGON_FAILURE || Error == ERROR_ACCESS_DENIED || Error == ERROR_INVALID_PASSWORD ||
+				Error == ERROR_BAD_USERNAME || Error == ERROR_NO_LOGON_SERVERS || Error == ERROR_SESSION_CREDENTIAL_CONFLICT;
+
+			if (NameMightBeLocal && !Cancelled && !Name.empty() && Name.find_first_of(L"\\@") == string::npos)
 			{
 				// If the specified user name does not look like "ComputerName\UserName" nor "User@Domain"
 				// and the plug-in failed to log on to the remote machine, the specified user name can be
 				// interpreted as user name of the remote computer, so let's transform it to look like
 				// "Computer\User"
-				const auto Start = Res.lpRemoteName.find_first_not_of(L'\\');
-				const auto End = Start == string::npos? string::npos : Res.lpRemoteName.find(L'\\', Start);
-				const auto Server = Start == string::npos? string{} : Res.lpRemoteName.substr(Start, End == string::npos? string::npos : End - Start);
-				Name = Server + L"\\" + Name;
+				Name = ServerOf(Res.lpRemoteName) + L"\\" + Name;
 				// Try again to log on with the transformed user name.
 				continue;
 			}
@@ -605,7 +764,7 @@ static bool ConsumeEsc(HANDLE Input)
 	return false;
 }
 
-bool WaitCancellable(const std::function<bool()>& IsDone)
+bool WaitCancellable(const std::function<bool()>& IsDone, const wchar_t* What)
 {
 	const auto Input = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
 	const auto Start = GetTickCount64();
@@ -621,7 +780,7 @@ bool WaitCancellable(const std::function<bool()>& IsDone)
 		}
 
 		if (!Box && GetTickCount64() - Start >= WaitBoxDelayMs)
-			Box = std::make_unique<TSaveScreen>();
+			Box = std::make_unique<TSaveScreen>(What);
 
 		Sleep(Pause);
 	}
@@ -936,12 +1095,16 @@ namespace Scanner
 			}
 
 			// try again with connection
-			NetApi::AddConnection(*Parent, true);
+			if (!NetApi::IsLogonError(Error) && !NetApi::IsUnreachableError(Error) && NetApi::AddConnection(*Parent, true))
+				Error = NetApi::EnumResources(RESOURCE_GLOBALNET, RESOURCETYPE_ANY, 0, Parent, Sink);
 
-			if (NetApi::EnumResources(RESOURCE_GLOBALNET, RESOURCETYPE_ANY, 0, Parent, Sink) != NO_ERROR)
+			if (Error != NO_ERROR)
+			{
+				// Not an empty folder: taking it for one would let the next Enter in without asking for a password.
 				Job->Clear();
-
-			Error = NO_ERROR;
+				Job->Finish(Error);
+				return;
+			}
 		}
 
 		if (!Job->Cancelled && Req.WantHiddenShares && Parent && Req.Resource.dwDisplayType == RESOURCEDISPLAYTYPE_SERVER)
@@ -1159,6 +1322,11 @@ namespace Scanner
 				NetResource Res;
 				if (!In.Resource(Res))
 					return;
+
+				// Discovered computers have their address in the comment. It's needed before discovery gets to them again.
+				if (Res.dwDisplayType == RESOURCEDISPLAYTYPE_SERVER && Res.lpRemoteName.size() > 2)
+					Discovery::RememberAddress(Res.lpRemoteName.substr(2), Res.lpComment.substr(0, Res.lpComment.find(L' ')));
+
 				Item.Items.emplace_back(std::move(Res));
 			}
 
@@ -1735,6 +1903,10 @@ namespace Scanner
 	void RefreshLocalNetwork(bool ScanNetwork)
 	{
 		if (!ScanNetwork || S->LocalNetworkJob)
+			return;
+
+		// This is a question for the legacy browser as well.
+		if (SecondsNow() - LegacyBrowserFailed.load() < LegacyBrowserRetrySeconds)
 			return;
 
 		auto Job = std::make_shared<LocalNetworkScan>();
